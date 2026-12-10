@@ -154,6 +154,7 @@ For 32-bit devices compatible with restores/downgrades (see README):
     --multipatch              Enable multipatch to get past "gas gauge" error (aka error 29 in iTunes)
                               This patch also attempts to get past "invalid ticket" error
     --memory                  Enable memory option for creating IPSW
+    --nand-patch              Enable later NAND option (iPhone 4S DRA v6 to iOS 5.1.x only)
     --pwned-dfu               Assume that device is in pwned DFU mode
     --pwned-recovery          Assume that device is in pwned recovery mode (experimental)
     --ra1n-timeout=<value>    Set RA1N_ABORT_TIMEOUT for litera1n A6(X) (recommended: 1000000)
@@ -3304,6 +3305,25 @@ ipsw_preference_set() {
         echo
     fi
 
+    if [[ $device_target_drav6 != 1 || $device_type != "iPhone4,1" || $device_target_vers != "5.1"* ]]; then
+        ipsw_nand_patch=
+    elif [[ -z $ipsw_nand_patch ]]; then
+        input "Later iPhone 4S NAND Option"
+        print "* Later iPhone 4S hardware (8GB models, for example) has a NAND that iOS 5 cannot use."
+        print "* Such devices do not boot iOS 5 after the restore unless this option is enabled."
+        print "* When enabled, iBoot and the kernel are patched for that NAND, and the baseband"
+        print "  firmware is linked to the path where iOS 5 looks for it."
+        print "* This option is disabled by default (N). Enable it only if your device needs it."
+        select_yesno "Enable this option?" 0
+        if [[ $? != 0 ]]; then
+            log "Later NAND option enabled by user."
+            ipsw_nand_patch=1
+        else
+            log "Later NAND option disabled."
+        fi
+        echo
+    fi
+
     if [[ $ipsw_jailbreak == 1 && -z $ipsw_stashing ]]; then
         input "Stashing to free up space on system partition"
         print "* When enabled, Cydia will move some components to the data partition on its first run."
@@ -4689,6 +4709,11 @@ patch_iboot() {
     if [[ ! -s iBoot.pwned ]]; then
         error "Failed to patch iBoot."
     fi
+    if [[ $1 == "--logo" && $ipsw_nand_patch == 1 ]]; then
+        # later 4s hardware: single-ce nand on one fmi bus, ios 6 partition table with pool partitions
+        "$dir/ios5nandpatcher" iBoot.pwned iBoot.nand || error "Failed to patch iBoot for later iPhone 4S NAND."
+        mv iBoot.nand iBoot.pwned
+    fi
     "$dir/xpwntool" iBoot.pwned iBoot -t iBoot.orig
     if [[ $device_type == "iPad1,1" || $device_type == "iPhone5,"* ]]; then
         # ibec
@@ -5985,6 +6010,13 @@ ipsw_prepare_powder() {
     if [[ $device_actrec == 1 ]]; then
         ExtraArgs+=" ../saved/$device_type/activation-$device_ecid.tar"
     fi
+    if [[ $ipsw_nand_patch == 1 && $device_type != "$device_disable_bbupdate" ]]; then
+        # ios 5 looks for the personalized baseband firmware here, the restore writes it to the ios 6+ path
+        mkdir -p usr/standalone/firmware
+        ln -s ../../local/standalone/firmware/Baseband/Trek/Trek-personalized.zip usr/standalone/firmware/Trek-personalized.zip
+        tar -cvf trek-personalized.tar usr/standalone/firmware
+        JBFiles+=(trek-personalized.tar)
+    fi
     ipsw_prepare_partition_script
     if [[ $hacktivate_dap == 1 ]]; then
         ExtraArgs+=" $jelbrek/hacktivate_dap.tar"
@@ -6013,6 +6045,17 @@ ipsw_prepare_powder() {
                 zip -r0 temp.ipsw $all_flash/iBoot*.img3
             ;;
         esac
+    fi
+    if [[ $ipsw_nand_patch == 1 ]]; then
+        # same for the kernelcache, plus the nand reset on wake
+        local kernel_iv=$(echo $device_fw_key | $jq -j '.keys[] | select(.image == "Kernelcache") | .iv')
+        local kernel_key=$(echo $device_fw_key | $jq -j '.keys[] | select(.image == "Kernelcache") | .key')
+        file_extract_from_archive temp.ipsw kernelcache.release.n94
+        mv kernelcache.release.n94 kernelcache.orig
+        "$dir/xpwntool" kernelcache.orig kernelcache.dec -iv $kernel_iv -k $kernel_key
+        "$dir/ios5nandpatcher" kernelcache.dec kernelcache.patched || error "Failed to patch kernelcache for later iPhone 4S NAND."
+        "$dir/xpwntool" kernelcache.patched kernelcache.release.n94 -t kernelcache.orig -iv $kernel_iv -k $kernel_key
+        zip -r0 temp.ipsw kernelcache.release.n94
     fi
     ipsw_prepare_battery_images
     ipsw_prepare_logos_add
@@ -10728,6 +10771,7 @@ ipsw_custom_set() {
             ipsw_custom+="0"
         elif [[ $device_target_drav6 == 1 ]]; then
             ipsw_custom+="6"
+            [[ $ipsw_nand_patch == 1 ]] && ipsw_custom+="N"
         fi
     fi
     if [[ $device_target_tethered == 1 ]]; then
@@ -13330,6 +13374,7 @@ for i in "$@"; do
         "--jailbreak"       ) ipsw_jailbreak=1;;
         "--gasgauge-patch" | "--multipatch") ipsw_gasgauge_patch=1;;
         "--memory"          ) ipsw_memory=1;;
+        "--nand-patch"      ) ipsw_nand_patch=1;;
         "--pwned-dfu"       ) device_pwndfu=1;;
         "--pwned-recovery"  ) device_pwnrec=1;;
         "--ra1n-timeout="*  ) device_ra1n_timeout="${i#*=}";;
